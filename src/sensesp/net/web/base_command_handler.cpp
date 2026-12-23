@@ -20,23 +20,20 @@ namespace sensesp {
 
 namespace {
 
-// Strips an optional ":port" suffix from a Host/Origin authority.
 String strip_port(const String& authority) {
   int colon = authority.lastIndexOf(':');
   return colon < 0 ? authority : authority.substring(0, colon);
 }
 
-// True if `ip` is a non-zero address currently assigned to one of this
-// device's own network interfaces.
 bool is_own_interface_ip(const IPAddress& ip) {
+  // A disabled soft-AP or absent Ethernet interface reports 0.0.0.0; a Host of
+  // 0.0.0.0 must not match one of those, so reject it before comparing.
   if (ip == IPAddress(0, 0, 0, 0)) {
     return false;
   }
   return ip == WiFi.localIP() || ip == WiFi.softAPIP() || ip == ETH.localIP();
 }
 
-// True if `host` (already stripped of any port) is an address this device
-// actually owns: its mDNS name, or the IP of one of its live interfaces.
 bool is_own_host(const String& host) {
   String hostname = SensESPBaseApp::get_hostname();
   if (hostname.length() > 0 && host.equalsIgnoreCase(hostname + ".local")) {
@@ -96,10 +93,9 @@ void add_http_reset_handler(std::shared_ptr<HTTPServer>& server) {
         if (!check_origin(req)) {
           return ESP_FAIL;
         }
-        httpd_resp_send(req,
-                        "Resetting device back to factory defaults. "
-                        "You may have to reconfigure the WiFi settings.",
-                        0);
+        httpd_resp_sendstr(req,
+                           "Resetting device back to factory defaults. "
+                           "You may have to reconfigure the WiFi settings.");
         event_loop()->onDelay(500, []() { SensESPBaseApp::get()->reset(); });
         return ESP_OK;
       });
@@ -112,7 +108,7 @@ void add_http_restart_handler(std::shared_ptr<HTTPServer>& server) {
         if (!check_origin(req)) {
           return ESP_FAIL;
         }
-        httpd_resp_send(req, "Restarting device", 0);
+        httpd_resp_sendstr(req, "Restarting device");
         event_loop()->onDelay(500, []() { ESP.restart(); });
         return ESP_OK;
       });

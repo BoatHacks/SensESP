@@ -1,4 +1,5 @@
-import { ButtonCard } from "components/Card";
+import { isAbortError } from "common/requestQueue";
+import { ButtonCard, Card } from "components/Card";
 import { ToastMessage } from "components/ToastMessage";
 import { AppPage } from "pages/AppPage";
 import { type JSX } from "preact";
@@ -9,7 +10,7 @@ import { PageHeading } from "../PageHeading";
 interface UIButtonInfo {
   name: string;
   title: string;
-  must_confirm: boolean;
+  mustConfirm: boolean;
 }
 
 export function ControlPage(): JSX.Element {
@@ -24,34 +25,62 @@ export function ControlPage(): JSX.Element {
 }
 
 function ControlCards(): JSX.Element {
-  const [buttons, setButtons] = useState<UIButtonInfo[]>([]);
-  const [loadError, setLoadError] = useState<string>("");
+  const [buttons, setButtons] = useState<UIButtonInfo[] | null>(null);
+  const [failed, setFailed] = useState<boolean>(false);
+  const [reloadToken, setReloadToken] = useState<number>(0);
 
   useEffect(() => {
+    const controller = new AbortController();
+    setFailed(false);
+
     void (async () => {
       try {
-        const res = await fetch("/api/buttons");
+        const res = await fetch("/api/buttons", { signal: controller.signal });
         if (!res.ok) {
-          setLoadError(`Failed to load buttons: ${res.status} ${res.statusText}`);
-          return;
+          throw new Error(`${res.status} ${res.statusText}`);
         }
-        setButtons(await res.json());
+        setButtons((await res.json()) as UIButtonInfo[]);
       } catch (e) {
-        setLoadError(`Failed to load buttons: ${(e as Error).message}`);
+        if (isAbortError(e)) return;
+        console.warn("Failed to load the button list", e);
+        setFailed(true);
       }
     })();
-  }, []);
 
-  if (loadError) {
+    return () => controller.abort();
+  }, [reloadToken]);
+
+  if (failed) {
     return (
       <div className="alert alert-danger" role="alert">
-        {loadError}
+        <p className="mb-1">Couldn't reach the device to load its controls.</p>
+        <p className="mb-2 small">
+          Make sure it's powered on and connected to the network, then try
+          again.
+        </p>
+        <button
+          className="btn btn-outline-secondary btn-sm"
+          type="button"
+          onClick={() => setReloadToken((token) => token + 1)}
+        >
+          Retry
+        </button>
       </div>
     );
   }
 
+  if (buttons === null) {
+    return (
+      <Card loading title="">
+        <></>
+      </Card>
+    );
+  }
+
   if (buttons.length === 0) {
-    return <p>No controls have been registered by this device&apos;s firmware.</p>;
+    return (
+      <p>No controls have been registered by this device&apos;s firmware.</p>
+    );
   }
 
   return (
@@ -74,12 +103,13 @@ function UIButtonCard({ button }: UIButtonCardProps): JSX.Element {
 
   async function handleClick(): Promise<void> {
     if (
-      button.must_confirm &&
+      button.mustConfirm &&
       !window.confirm(`Are you sure you want to trigger "${button.title}"?`)
     ) {
       return;
     }
 
+    setHttpErrorText("");
     setPending(true);
     try {
       const response = await fetch(
@@ -92,7 +122,7 @@ function UIButtonCard({ button }: UIButtonCardProps): JSX.Element {
       }
       setShowSuccessToast(true);
     } catch (e) {
-      setHttpErrorText(`Error triggering "${button.title}": ${e}`);
+      setHttpErrorText(String(e));
     } finally {
       setPending(false);
     }
@@ -118,7 +148,7 @@ function UIButtonCard({ button }: UIButtonCardProps): JSX.Element {
       <ButtonCard
         title={button.title}
         buttonText={button.title}
-        buttonVariant={button.must_confirm ? "danger" : "primary"}
+        buttonVariant={button.mustConfirm ? "danger" : "primary"}
         isButtonEnabled={!pending}
         onClick={() => {
           void handleClick();

@@ -13,6 +13,7 @@
 #include <set>
 
 #include "sensesp/signalk/signalk_delta_queue.h"
+#include "sensesp/signalk/signalk_ws_connect_due.h"
 #include "sensesp/system/observablevalue.h"
 #include "sensesp/system/task_queue_producer.h"
 #include "sensesp/system/valueproducer.h"
@@ -57,11 +58,19 @@ static constexpr int kHttpUnauthorized = 401;
 /**
  * @brief Decide whether a failed WebSocket upgrade should clear the auth token.
  *
- * Only an authenticated (TLS) channel yields a trustworthy handshake status;
- * over plaintext the status could be injected by an on-path attacker, so the
- * token is never discarded based on it.
+ * A 401 on the upgrade means the server rejected the presented token, and the
+ * device must re-request access to recover; the caller acts on it only when a
+ * token was actually sent. The decision is transport-independent: over
+ * plaintext the status is unauthenticated, so anything that can answer for the
+ * server (an on-path attacker, or any same-network device when mDNS discovery
+ * is enabled) can inject a 401 to force a token wipe and a manual re-approval.
+ * But gating on TLS leaves a plaintext deployment with no recovery route at
+ * all, locked out indefinitely on a stale token. Recovering on its own is the
+ * better failure mode. TLS deployments with a pinned TOFU anchor are
+ * unaffected, since their 401 is authenticated; with TOFU disabled or before
+ * an anchor is pinned, the status is as spoofable as plaintext.
  */
-bool should_clear_token_on_status(bool ssl_enabled, int handshake_status);
+bool should_clear_token_on_status(int handshake_status);
 
 enum class SKWSConnectionState {
   kSKWSDisconnected,
@@ -136,7 +145,9 @@ class SKWSClient : public FileSystemSaveable,
   /// worker's client_.store(h) and orphan a live client (leak + dropped events).
   /// Has no callers today. See #1033.
   void restart();
-  bool is_connect_due() const { return millis() >= next_attempt_ms_; }
+  bool is_connect_due() const {
+    return sk_connect_due(millis(), last_attempt_ms_, attempt_wait_ms_);
+  }
   void send_delta();
 
   /**
@@ -328,7 +339,8 @@ class SKWSClient : public FileSystemSaveable,
   String polling_href_ = "";
   String auth_token_ = NULL_AUTH_TOKEN;
 
-  unsigned long next_attempt_ms_ = 0;
+  unsigned long last_attempt_ms_ = 0;
+  unsigned long attempt_wait_ms_ = 0;
   unsigned long connect_interval_ms_ = 2000;
 
   // SSL/TLS configuration
@@ -517,8 +529,9 @@ class SKWSClient : public FileSystemSaveable,
   SKWSConnectionState get_connection_state() { return task_connection_state_; }
 
   void schedule_reconnect() {
-    next_attempt_ms_ = millis() + connect_interval_ms_ +
-                       (esp_random() % (connect_interval_ms_ / 4 + 1));
+    last_attempt_ms_ = millis();
+    attempt_wait_ms_ =
+        connect_interval_ms_ + (esp_random() % (connect_interval_ms_ / 4 + 1));
     connect_interval_ms_ =
         std::min(connect_interval_ms_ * 2, (unsigned long)60000);
   }

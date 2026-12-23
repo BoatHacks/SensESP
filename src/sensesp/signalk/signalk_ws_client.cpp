@@ -40,6 +40,10 @@ constexpr TickType_t kWsSendTimeoutTicks = pdMS_TO_TICKS(5000);
 // the event loop). 0 = enqueue if the ws-client lock and transport are free
 // right now, otherwise fail fast. Deltas are supersedable. See SignalK/SensESP#1033.
 constexpr TickType_t kWsDeltaSendTimeoutTicks = 0;
+// After a self-stop, the IDF 4.4 client task still closes its transport (a
+// TLS close_notify on wss) and sets STOPPED_BIT in the event group destroy()
+// frees.
+constexpr TickType_t kWsSelfStoppedTaskGraceTicks = pdMS_TO_TICKS(1000);
 // A device that keeps producing a delta larger than the buffer would drop one
 // every send cycle; rate-limit the warning so it does not flood the log.
 constexpr uint32_t kOversizeDropLogIntervalMs = 10000;
@@ -337,6 +341,9 @@ static void websocket_event_handler(void* handler_args,
       ws_client->on_connected();
       break;
     case WEBSOCKET_EVENT_DISCONNECTED:
+    // A close frame from the server ends the client task with CLOSED and no
+    // DISCONNECTED event, and the client does not reconnect by itself.
+    case WEBSOCKET_EVENT_CLOSED:
       ws_client->on_disconnected();
       break;
     case WEBSOCKET_EVENT_DATA:
@@ -417,25 +424,28 @@ void SKWSClient::on_disconnected() {
   this->set_connection_state(SKWSConnectionState::kSKWSDisconnected);
 }
 
+bool should_clear_token_on_status(int handshake_status) {
+  return handshake_status == kHttpUnauthorized;
+}
+
 /**
  * @brief Called when the websocket connection encounters an error.
  *
  * Called in the websocket task context.
  *
  */
-bool should_clear_token_on_status(bool ssl_enabled, int handshake_status) {
-  return ssl_enabled && handshake_status == kHttpUnauthorized;
-}
-
 void SKWSClient::on_error(int handshake_status) {
   this->set_connection_state(SKWSConnectionState::kSKWSDisconnected);
-  if (should_clear_token_on_status(ssl_enabled_, handshake_status)) {
+  if (auth_token_ != NULL_AUTH_TOKEN &&
+      should_clear_token_on_status(handshake_status)) {
     // The server rejected the token on the WebSocket upgrade (e.g. the server
     // was reinstalled, or the device was moved to a different server). Clear it
-    // so the next reconnect requests fresh access, and shorten the backoff so
-    // re-authorization starts promptly instead of after the (possibly grown)
-    // reconnect interval. A non-401 error (transport, TLS, network) leaves the
-    // token intact and simply retries.
+    // so the next reconnect requests fresh access, and reset the backoff so
+    // attempts after the already-scheduled one come at the short interval. A
+    // 401 on a tokenless upgrade cannot mean a stale token: it falls through
+    // to the retry branch, keeping the backoff growing and avoiding a config
+    // flash write per attempt. A non-401 error (transport, TLS, network)
+    // leaves the token intact and simply retries.
     ESP_LOGW(__FILENAME__, "Token rejected (%d), requesting new access",
              handshake_status);
     auth_token_ = NULL_AUTH_TOKEN;
@@ -1483,7 +1493,12 @@ void SKWSClient::teardown_task(void* arg) {
   // Blocking: esp_websocket_client_stop() waits for the client's task to exit
   // (up to one ~1 s poll cycle), destroy() frees its buffers. Run here, on a
   // throwaway task, so it never blocks the connect/event-loop context.
-  esp_websocket_client_stop(a->handle);
+  if (esp_websocket_client_stop(a->handle) == ESP_FAIL) {
+    // The client task stopped on its own after a server close frame. The IDF
+    // 4.4 client reports that as soon as it dispatches CLOSED, before the task
+    // has closed its transport; let it finish before its resources are freed.
+    vTaskDelay(kWsSelfStoppedTaskGraceTicks);
+  }
   esp_websocket_client_destroy(a->handle);
   a->self->teardown_in_progress_.store(false);
   delete a;
@@ -1534,6 +1549,15 @@ void SKWSClient::restart() {
 
 void SKWSClient::send_delta() {
   if (get_connection_state() == SKWSConnectionState::kSKWSConnected) {
+    // A server close frame moves the client out of CONNECTED at once, before
+    // it dispatches CLOSED, and the IDF 4.4 client dispatches no event at all
+    // when the server's TCP close follows late. Without this check the state
+    // could stay Connected and never reconnect.
+    if (!esp_websocket_client_is_connected(client_.load())) {
+      ESP_LOGW(__FILENAME__, "WebSocket client is no longer connected");
+      set_connection_state(SKWSConnectionState::kSKWSDisconnected);
+      return;
+    }
     if (sk_delta_queue_->data_available()) {
       std::vector<String> deltas;
       sk_delta_queue_->get_deltas(deltas);

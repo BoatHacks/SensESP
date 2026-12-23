@@ -219,16 +219,19 @@ The first line instantiates a Sensor of type DigitalInputCounter. The second lin
 A much more complex example is `temperature_sender.cpp`, where the meat of the program is this:
 
 ```c++
-auto* analog_input = new AnalogInput();
+auto* analog_input = new RepeatSensor<float>(1000, [pin]() {
+  return analogReadMilliVolts(pin) / 1000.;
+});
 
-analog_input->connect_to(new AnalogVoltage())
-    ->connect_to(new VoltageDividerR2(R1, Vin, "/gen/temp/sender"))
-    ->connect_to(new TemperatureInterpreter("/gen/temp/curve"))
-    ->connect_to(new Linear(1.0, 0.0, "/gen/temp/calibrate"))
-    ->connect_to(new SKOutputFloat(sk_path, "/gen/temp/sk"));
+analog_input
+    ->connect_to(new VoltageDividerR2(R1, volt_div_v_in,
+                                      "/12V_alternator/temp/sender"))
+    ->connect_to(new TemperatureInterpreter("/12V_alternator/temp/curve"))
+    ->connect_to(new Linear(1.0, 0.0, "/12V_alternator/temp/calibrate"))
+    ->connect_to(new SKOutputFloat(sk_path, "/12V_alternator/temp/sk"));
 ```
 
-In this example, there is still only one Sensor (AnalogInput), but several Transforms, all required to turn the raw value from the Analog Input pin on the MCU into a temperature that's sent to the Signal K Server.
+In this example, there is still only one Sensor - a RepeatSensor that reads the pin voltage in volts - but several Transforms, all required to turn that voltage into a temperature that's sent to the Signal K Server.
 
 You can also include multiple Sensors, each with at least one Transform, in the same program, such as including both of the examples above into the same `main.cpp`, one after the other.
 
@@ -315,22 +318,22 @@ auto* analog_input = new AnalogInput();
 creates an AnalogInput Sensor whose Read Delay will be the default 200 ms, and which can't be configured.
 
 ```c++
-auto* analog_input = new AnalogInput(250);
+auto* analog_input = new AnalogInput(36, 250);
 ```
 
-creates a Sensor with a 250 ms Read Delay that still can't be adjusted in real time, because there is no config_path parameter.
+creates a Sensor reading GPIO 36 with a 250 ms Read Delay that still can't be adjusted in real time, because there is no config_path parameter.
 
 Defining a config_path parameter allows the object to save its configuration to the device file system:
 
 ```c++
-auto* analog_input = new AnalogInput(250, "/analogInput");
+auto* analog_input = new AnalogInput(36, 250, "/analogInput");
 ```
 
 Your configuration path parameter can also be passed with a variable you create, like this:
 
 ```c++
 const char* sensor_config_path = "/analogInput";
-auto* analog_input = new AnalogInput(250, sensor_config_path);
+auto* analog_input = new AnalogInput(36, 250, sensor_config_path);
 ```
 
 Now, if you want to expose the object to the web interface, call `ConfigItem` on it:
@@ -407,3 +410,7 @@ Here are three different ways to specify the Units for any data you're sending t
 ```
 
 If the only metadata you want to provide is the Units, that's most easily done the first of the three ways above. If you want to provide more metadata than just the Units, the last way above is probably best. It's certainly easier to understand than the middle approach above.
+
+### Display scale, zones, and other metadata fields
+
+Beyond the descriptive fields above, `SKMetadata` supports the remaining fields of the Signal K [meta model](https://signalk.org/specification/1.5.0/doc/data_model_metadata.html): `supportsPut`, `example`, `displayScale`, and `zones`. A `displayScale` gives gauges a fixed range and requires both bounds. `zones` map value ranges to alarm states; a missing zone bound means the zone is unbounded on that side. SensESP emits zones in the order they were added; consumers differ in how they resolve overlapping zones, so prefer non-overlapping zones. See the [`rpm_counter.cpp` example](https://github.com/SignalK/SensESP/blob/main/examples/rpm_counter.cpp) for a display scale and alarm zones in context.
